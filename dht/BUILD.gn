@@ -1,0 +1,57 @@
+# Copyright 2026 The WebRTC project authors. All Rights Reserved.
+#
+# Use of this source code is governed by a BSD-style license
+# that can be found in the LICENSE file in the root of the source
+# tree. An additional intellectual property rights grant can be found
+# in the file PATENTS.  All contributing project authors may
+# be found in the AUTHORS file in the root of the source tree.
+
+import("../webrtc.gni")
+
+rtc_library("dht") {
+  visibility = [ "*" ]
+  sources = [
+    "crypto.cc",
+    "crypto.h",
+    "dht_node.cc",
+    "dht_node.h",
+    "dht_transport.cc",
+    "dht_transport.h",
+    "dht_types.cc",
+    "dht_types.h",
+    "node_id.cc",
+    "node_id.h",
+    "protocol.cc",
+    "protocol.h",
+    "routing_table.cc",
+    "routing_table.h",
+    "wire.cc",
+    "wire.h",
+  ]
+  deps = [
+    "../api:scoped_refptr",
+    "../api/task_queue",
+    "../api/task_queue:pending_task_safety_flag",
+    "../rtc_base:checks",
+    "../rtc_base:ip_address",
+    "../rtc_base:logging",
+    "../rtc_base:timeutils",
+    "../rtc_base/system:rtc_export",
+    "//third_party/boringssl",
+  ]
+}
+
+if (rtc_include_tests && !build_with_chromium) {
+  rtc_test_suite("dht_unittests") {
+    tests = [ ":dht_unittest" ]
+  }
+
+  rtc_cc_test("dht_unittest") {
+    sources = [ "dht_unittest.cc" ]
+    deps = [
+      ":dht",
+      "../rtc_base:threading",
+      "../test:test_support",
+    ]
+  }
+}

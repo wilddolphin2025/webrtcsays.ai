@@ -49,6 +49,15 @@ std::unique_ptr<BleTokenAudioCodec> BleTokenAudioCodec::Create(
     return nullptr;
   }
   impl->paths.model_dir = model_dir;
+  // The 1-frame decoder can be slower than real time on some iPhones. The
+  // 2-frame decoder amortizes the Core ML call and leaves headroom for the
+  // 80 ms BLE cadence; it adds 80 ms of receive collection latency.
+  const std::string n2 = "stream/lc_dec_n2_int8.mlmodelc";
+  if (webrtc::cetacall::FileExists(
+          webrtc::cetacall::JoinPath(model_dir, n2))) {
+    impl->chunk.new_frames = 2;
+    impl->paths.decoder_model = n2;
+  }
   impl->backend = webrtc::cetacall::CreateCoreMlBackend();
   if (!impl->backend) {
     SetError(error, "Core ML CetaCall backend is unavailable");

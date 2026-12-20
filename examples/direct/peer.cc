@@ -496,8 +496,11 @@ void DirectPeer::BeginCall() {
     MarkSessionStart();
     StartCallStatsIfEnabled();
     const uint64_t gen = ++call_generation_;
+    ++ice_restart_generation_;
     in_call_ = true;
     media_connected_ = false;
+    ice_restart_in_progress_ = false;
+    auto_ice_restart_tried_ = false;
     pc_state_ = webrtc::PeerConnectionInterface::PeerConnectionState::kNew;
     if (opts_.call_setup_timeout_ms > 0 && main_thread()) {
         main_thread()->PostDelayedTask(
@@ -541,24 +544,43 @@ void DirectPeer::OnConnectionChange(
     switch (new_state) {
         case State::kConnected:
             media_connected_ = true;
+            ice_restart_in_progress_ = false;
+            auto_ice_restart_tried_ = false;
             if (call_stats_) call_stats_->OnIceConnected();
             break;
-        case State::kFailed:
+        case State::kFailed: {
+            // During a network handoff / ICE restart, let the restart grace timer decide
+            // instead of immediately tearing down the call.
+            if (ice_restart_in_progress_.load()) {
+                RTC_LOG(LS_INFO) << "PeerConnectionState kFailed during ICE restart; waiting for grace window";
+                break;
+            }
+            // If media was established and we haven't tried an automatic ICE restart yet,
+            // attempt one before giving up.
+            if (in_call_.load() && media_connected_.load() && !auto_ice_restart_tried_.exchange(true)) {
+                RTC_LOG(LS_INFO) << "PeerConnectionState kFailed on active call; attempting automatic ICE restart";
+                RestartIce();
+                break;
+            }
             // ICE gave up (consent expired or no candidate pair works).
             EndCall("media failed", /*notify_remote=*/true);
             break;
+        }
         case State::kDisconnected: {
             // Often transient (Wi-Fi roam, NAT rebinding); give ICE a chance.
             const uint64_t gen = call_generation_;
-            if (opts_.media_grace_ms > 0 && main_thread()) {
+            const int grace_ms = ice_restart_in_progress_.load()
+                                     ? std::max(opts_.media_grace_ms, 15000)
+                                     : opts_.media_grace_ms;
+            if (grace_ms > 0 && main_thread()) {
                 main_thread()->PostDelayedTask(
                     [this, gen] {
                         if (gen == call_generation_ &&
-                            pc_state_ == State::kDisconnected) {
+                            (pc_state_ == State::kDisconnected || pc_state_ == State::kFailed)) {
                             EndCall("media disconnected", /*notify_remote=*/true);
                         }
                     },
-                    webrtc::TimeDelta::Millis(opts_.media_grace_ms));
+                    webrtc::TimeDelta::Millis(grace_ms));
             }
             break;
         }
@@ -734,22 +756,23 @@ void DirectPeer::HandleMessage(webrtc::AsyncPacketSocket* socket,
           RTC_LOG(LS_ERROR) << "Peer is not a caller, cannot wait";
         }
    } else if (message.find(Msg::kOfferPrefix) == 0) {
-      fprintf(stderr, "[peer] HandleMessage OFFER (caller=%d) len=%zu\n",
-              is_caller() ? 1 : 0, message.size());
-      if (!is_caller()) {
+      fprintf(stderr, "[peer] HandleMessage OFFER (caller=%d, in_call=%d) len=%zu\n",
+              is_caller() ? 1 : 0, in_call_.load() ? 1 : 0, message.size());
+      if (!is_caller() || (in_call_.load() && peer_connection_ != nullptr)) {
         const size_t prefix_len = sizeof(Msg::kOfferPrefix) - 1; // length of "OFFER:"
         std::string sdp = message.substr(prefix_len);
         ApplyOfferedVoice(sdp);
-        SetRemoteDescription(sdp);
+        SetRemoteDescription(sdp, webrtc::SdpType::kOffer);
       } else {
-        RTC_LOG(LS_WARNING) << "Received OFFER while in caller mode; ignoring";
+        RTC_LOG(LS_WARNING) << "Received OFFER while in caller mode with no active call; ignoring";
       }
 
-   } else if (is_caller() && message.find(Msg::kAnswerPrefix) == 0) {
+   } else if ((is_caller() || (in_call_.load() && peer_connection_ != nullptr)) &&
+              message.find(Msg::kAnswerPrefix) == 0) {
       const size_t prefix_len = sizeof(Msg::kAnswerPrefix) - 1; // length of "ANSWER:"
       std::string sdp = message.substr(prefix_len);
       NoteAnswerVoices(sdp);
-      SetRemoteDescription(sdp);
+      SetRemoteDescription(sdp, webrtc::SdpType::kAnswer);
    } else if (message.find(Msg::kFacePrefix) == 0) {
       std::string payload = message.substr(sizeof(Msg::kFacePrefix) - 1);
       RTC_LOG(LS_INFO) << "Received FACE command with payload size: " << payload.size();
@@ -1008,9 +1031,76 @@ void DirectPeer::SendVoiceReoffer() {
   pc->CreateOffer(voice_offer_observer_.get(), webrtc::PeerConnectionInterface::RTCOfferAnswerOptions{});
 }
 
+void DirectPeer::RestartIce() {
+    if (!in_call_.load()) return;
+    const uint64_t call_gen = call_generation_.load();
+    const uint64_t restart_gen = ++ice_restart_generation_;
+    ice_restart_in_progress_ = true;
+    constexpr int kIceRestartGraceMs = 15000;
+    if (main_thread()) {
+        main_thread()->PostDelayedTask(
+            [this, call_gen, restart_gen] {
+                if (call_gen == call_generation_.load() &&
+                    restart_gen == ice_restart_generation_.load() &&
+                    ice_restart_in_progress_.load()) {
+                    ice_restart_in_progress_ = false;
+                    if (pc_state_ == webrtc::PeerConnectionInterface::PeerConnectionState::kFailed ||
+                        pc_state_ == webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected) {
+                        EndCall("ice restart timeout", /*notify_remote=*/true);
+                    }
+                }
+            },
+            webrtc::TimeDelta::Millis(kIceRestartGraceMs));
+    }
+    if (!signaling_thread()) return;
+    signaling_thread()->PostTask([this, call_gen]() {
+        if (call_gen != call_generation_.load() || !in_call_.load()) return;
+        auto pc = peer_connection();
+        if (!pc) return;
+        fprintf(stderr, "[peer] RestartIce: creating ice_restart offer\n");
+        DirectSignalingLog("ice-restart", "creating offer");
+        pc->RestartIce();
+        webrtc::PeerConnectionInterface::RTCOfferAnswerOptions offer_options;
+        offer_options.ice_restart = true;
+        voice_offer_observer_ = webrtc::make_ref_counted<LambdaCreateSessionDescriptionObserver>(
+            [this, call_gen](std::unique_ptr<webrtc::SessionDescriptionInterface> desc) {
+                if (call_gen != call_generation_.load() || !in_call_.load() || !peer_connection_) return;
+                std::string sdp;
+                desc->ToString(&sdp);
+                if (opts_.audio_codec == "opus" || opts_.opus_bitrate_bps > 0) {
+                    sdp = MungeOpusFmtp(std::move(sdp), opts_.opus_bitrate_bps, opts_.opus_ptime_ms, opts_.opus_dtx);
+                    webrtc::SdpParseError perr;
+                    if (auto patched = webrtc::CreateSessionDescription(desc->GetType(), sdp, &perr)) {
+                        desc = std::move(patched);
+                    }
+                }
+                voice_sld_observer_ = webrtc::make_ref_counted<LambdaSetLocalDescriptionObserver>(
+                    [this, sdp, call_gen](webrtc::RTCError error) {
+                        if (call_gen != call_generation_.load() || !in_call_.load()) return;
+                        if (!error.ok()) {
+                            fprintf(stderr, "[peer] RestartIce: SetLocalDescription failed: %s\n", error.message());
+                            return;
+                        }
+                        DrainPendingIceCandidates();
+                        const std::string wire_sdp = AddLangRequestToSdp(
+                            webrtc::AddVoiceRequestToSdp(sdp, voice_request()), lang_request());
+                        DirectSignalingLog("local-offer-ice-restart", wire_sdp);
+                        SendMessage(std::string(Msg::kOfferPrefix) + wire_sdp);
+                    });
+                peer_connection_->SetLocalDescription(std::move(desc), voice_sld_observer_);
+            });
+        pc->CreateOffer(voice_offer_observer_.get(), offer_options);
+    });
+}
+
 void DirectPeer::SetRemoteDescription(const std::string& sdp) {
-    DirectSignalingLog(is_caller() ? "remote-answer" : "remote-offer", sdp);
-    signaling_thread()->PostTask([this, sdp]() {
+    SetRemoteDescription(sdp, is_caller() ? webrtc::SdpType::kAnswer : webrtc::SdpType::kOffer);
+}
+
+void DirectPeer::SetRemoteDescription(const std::string& sdp, webrtc::SdpType sdp_type) {
+    const bool is_offer = (sdp_type == webrtc::SdpType::kOffer);
+    DirectSignalingLog(is_offer ? "remote-offer" : "remote-answer", sdp);
+    signaling_thread()->PostTask([this, sdp, sdp_type, is_offer]() {
         fprintf(stderr, "[peer] SetRemoteDescription enter (caller=%d) sdp_len=%zu\n",
                 is_caller() ? 1 : 0, sdp.size());
         fprintf(stderr, "%s\n",
@@ -1027,11 +1117,9 @@ void DirectPeer::SetRemoteDescription(const std::string& sdp) {
         }
 
         RTC_LOG(LS_INFO) << "Processing remote description as " 
-                        << (is_caller() ? "ANSWER" : "OFFER");
+                        << (is_offer ? "OFFER" : "ANSWER");
         
         webrtc::SdpParseError error;
-        webrtc::SdpType sdp_type = is_caller() ? webrtc::SdpType::kAnswer
-                                               : webrtc::SdpType::kOffer;
 
         auto remove_sdp_line_once = [](std::string* sdp_text, const std::string& line) -> bool {
           if (!sdp_text || line.empty()) return false;
@@ -1154,7 +1242,7 @@ void DirectPeer::SetRemoteDescription(const std::string& sdp) {
         fprintf(stderr, "[peer] SDP parsed ok, calling SetRemoteDescription\n");
 
         auto observer = webrtc::make_ref_counted<LambdaSetRemoteDescriptionObserver>(
-            [this](webrtc::RTCError error) {
+            [this, is_offer](webrtc::RTCError error) {
                 fprintf(stderr, "[peer] SetRemoteDescription callback ok=%d\n", error.ok() ? 1 : 0);
                 if (!error.ok()) {
                     fprintf(stderr, "[peer] SetRemoteDescription failed: %s\n", error.message());
@@ -1186,7 +1274,7 @@ void DirectPeer::SetRemoteDescription(const std::string& sdp) {
                     (direction == webrtc::RtpTransceiverDirection::kSendRecv ? "send/rcv" : 
                      direction == webrtc::RtpTransceiverDirection::kRecvOnly ? "recv-only" : "other");               
 
-                if (!is_caller() && 
+                if (is_offer && 
                     peer_connection()->signaling_state() == 
                         webrtc::PeerConnectionInterface::kHaveRemoteOffer) {
                     fprintf(stderr, "[peer] creating answer as callee\n");

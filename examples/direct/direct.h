@@ -458,6 +458,9 @@ class DIRECT_API DirectPeer : public DirectApplication {
   // a BYE is sent before media is torn down.
   void EndCall(const char* reason, bool notify_remote);
   bool InCall() const { return in_call_.load(); }
+  // Triggers an ICE restart offer (ice_restart = true) on the active PeerConnection
+  // and keeps the call alive across a 15 s recovery grace window. Thread-safe.
+  void RestartIce();
 
   void OnConnectionChange(
       webrtc::PeerConnectionInterface::PeerConnectionState new_state) override;
@@ -531,8 +534,11 @@ class DIRECT_API DirectPeer : public DirectApplication {
   // Bumped by BeginCall()/EndCall(); delayed tasks capture it and become
   // no-ops once the call they were armed for is gone.
   std::atomic<uint64_t> call_generation_{0};
+  std::atomic<uint64_t> ice_restart_generation_{0};
   std::atomic<bool> in_call_{false};
   std::atomic<bool> media_connected_{false};
+  std::atomic<bool> ice_restart_in_progress_{false};
+  std::atomic<bool> auto_ice_restart_tried_{false};
   std::atomic<webrtc::PeerConnectionInterface::PeerConnectionState> pc_state_{
       webrtc::PeerConnectionInterface::PeerConnectionState::kNew};
 
@@ -542,6 +548,7 @@ class DIRECT_API DirectPeer : public DirectApplication {
 
   // Session description methods
   void SetRemoteDescription(const std::string& sdp);
+  void SetRemoteDescription(const std::string& sdp, webrtc::SdpType sdp_type);
   void AddIceCandidate(const std::string& candidate_sdp, int mline_index);
 
   // Drain any ICE candidates that were received before both local and remote

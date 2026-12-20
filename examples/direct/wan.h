@@ -39,6 +39,12 @@ class DIRECT_API DirectWanClient : public DirectPeer {
   bool Accept();
   bool Reject();
   bool Hangup();
+  /// Re-opens the /direct WebSocket on the current network interface without
+  /// tearing down an active PeerConnection or call_id, then re-registers.
+  bool ReconnectSignaling();
+  /// Triggers an ICE restart over /direct for the active call. If signaling is
+  /// currently reconnecting, queues the ICE restart to fire upon REGISTER 200 OK.
+  bool RestartIce();
   /// Closes the /direct socket and stops reconnecting. The object stays alive.
   void Disconnect() override;
 
@@ -86,6 +92,7 @@ class DIRECT_API DirectWanClient : public DirectPeer {
   void SendIceJson(const std::string& candidate, int mline_index);
   void SendFrame(const std::string& frame);
   std::atomic<int> chat_outstanding_{0};
+  std::atomic<bool> pending_ice_restart_{false};
   void ResetCall();
   void CloseSocket();
 
@@ -96,6 +103,10 @@ class DIRECT_API DirectWanClient : public DirectPeer {
   mutable std::mutex state_mu_;
   bool registered_ = false;
   bool caller_ = false;
+  std::string host_;
+  int port_ = 443;
+  std::string path_;
+  std::string bearer_token_;
   std::string nickname_;
   std::string device_token_;
   std::string call_id_;

@@ -66,6 +66,13 @@ DirectWanClient::~DirectWanClient() {
 bool DirectWanClient::Connect(const std::string& host, int port,
                               const std::string& path,
                               const std::string& bearer_token) {
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    host_ = host;
+    port_ = port;
+    path_ = path;
+    bearer_token_ = bearer_token;
+  }
   CloseSocket();
   if (!ws_thread_) {
     ws_thread_ = webrtc::Thread::Create();
@@ -211,7 +218,46 @@ bool DirectWanClient::Hangup() {
   return true;
 }
 
+bool DirectWanClient::ReconnectSignaling() {
+  std::string host, path, token;
+  int port = 443;
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    host = host_;
+    port = port_;
+    path = path_;
+    token = bearer_token_;
+  }
+  if (host.empty() || path.empty()) return false;
+  if (!Connect(host, port, path, token)) {
+    return false;
+  }
+  SendRegister();
+  return true;
+}
+
+bool DirectWanClient::RestartIce() {
+  std::string id;
+  bool reg = false;
+  {
+    std::lock_guard<std::mutex> lock(state_mu_);
+    id = call_id_;
+    reg = registered_;
+  }
+  if (!InCall() || id.empty()) return false;
+  auto ws = ws_;
+  if (reg && ws && ws->is_connected()) {
+    pending_ice_restart_ = false;
+    DirectPeer::RestartIce();
+    return true;
+  }
+  // Signaling is reconnecting on the new network path; defer ICE restart until REGISTER 200 OK.
+  pending_ice_restart_ = true;
+  return ReconnectSignaling();
+}
+
 void DirectWanClient::Disconnect() {
+  pending_ice_restart_ = false;
   CloseSocket();
 }
 
@@ -317,8 +363,15 @@ void DirectWanClient::StartCallerOffer() {
 }
 
 void DirectWanClient::HandleOfferSdp(const std::string& sdp) {
-  opts_.mode = "callee";
   auto apply = [this, sdp]() {
+    // If a call is already active on an existing PeerConnection, treat the
+    // incoming OFFER as a mid-call renegotiation (e.g., ICE restart or voice swap)
+    // rather than tearing down the call.
+    if (InCall() && peer_connection_) {
+      this->HandleMessage(nullptr, "OFFER:" + sdp, webrtc::SocketAddress());
+      return;
+    }
+    opts_.mode = "callee";
     // A WAN offer starts a fresh call. Reusing the previous PeerConnection
     // makes the answer keep a stale ICE ufrag, so Android rejects its STUN
     // checks and ICE fails. Tear it down and start a new call generation.
@@ -334,7 +387,9 @@ void DirectWanClient::HandleOfferSdp(const std::string& sdp) {
 }
 
 void DirectWanClient::HandleAnswerSdp(const std::string& sdp) {
-  opts_.mode = "caller";
+  if (!InCall()) {
+    opts_.mode = "caller";
+  }
   this->HandleMessage(nullptr, "ANSWER:" + sdp, webrtc::SocketAddress());
 }
 
@@ -367,6 +422,7 @@ void DirectWanClient::OnCallEnded(bool notified_remote) {
 }
 
 void DirectWanClient::ResetCall() {
+  pending_ice_restart_ = false;
   std::lock_guard<std::mutex> lock(state_mu_);
   call_id_.clear();
   peer_name_.clear();
@@ -491,6 +547,9 @@ void DirectWanClient::OnWsMessage(const std::string& raw) {
       if (on_registered) on_registered();
     } else {
       if (on_chat_frame) on_chat_frame(frame);
+    }
+    if (pending_ice_restart_.exchange(false) && InCall()) {
+      DirectPeer::RestartIce();
     }
     return;
   }

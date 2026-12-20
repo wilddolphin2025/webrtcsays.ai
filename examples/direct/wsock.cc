@@ -154,9 +154,9 @@ void WebSocketClient::start_listening() {
   // Capture shared ownership so the object stays alive until callbacks finish.
   auto self = shared_from_this();
 
-  // First keepalive ping after 10 s, then every 5 s. start_listening()
-  // cannot reschedule itself: it returns immediately once running_ is set.
-  schedule_keepalive_ping(10);
+  // Initialize inbound liveness clock and start 10 s keepalive pings.
+  last_rx_ms_.store(monotonic_ms());
+  schedule_keepalive_ping(kKeepalivePingIntervalSec);
 
   network_thread_->PostTask([self]() {
     APP_LOG(AS_INFO) << "WebSocketClient::start_listening: Initial async_read posted";
@@ -214,40 +214,121 @@ std::string WebSocketClient::base64_encode(const std::string& in) {
   return out;
 }
 
+int64_t WebSocketClient::monotonic_ms() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+void WebSocketClient::set_socket_timeouts(int fd, int timeout_sec) {
+  if (fd < 0) return;
+  struct timeval tv;
+  tv.tv_sec = timeout_sec;
+  tv.tv_usec = 0;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+}
+
 bool WebSocketClient::create_socket_connection() {
-  // DNS resolution
-  struct addrinfo hints, *res;
+  // DNS resolution: AF_UNSPEC supports IPv6-only / NAT64 / DNS64 LTE networks as well as IPv4.
+  struct addrinfo hints, *res = nullptr;
   memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;
+  hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
 
   int status = getaddrinfo(config_.host.c_str(), config_.port.c_str(), &hints, &res);
-  if (status != 0) {
+  if (status != 0 || !res) {
     APP_LOG(AS_ERROR) << "getaddrinfo failed: " << gai_strerror(status);
     return false;
   }
 
-  // Create socket
-  sockfd_ = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-  if (sockfd_ < 0) {
-    APP_LOG(AS_ERROR) << "Socket creation failed: " << strerror(errno);
-    freeaddrinfo(res);
-    return false;
-  }
-  APP_LOG(AS_INFO) << "Socket created: " << sockfd_;
+  const int64_t total_budget_ms = std::max<int64_t>(config_.timeout_ms, 15000);
+  const int64_t start_ms = monotonic_ms();
+  int last_errno = 0;
 
-  // Connect to server
-  if (::connect(sockfd_, res->ai_addr, res->ai_addrlen) < 0) {
-    APP_LOG(AS_ERROR) << "Socket connect failed: " << strerror(errno);
-    close(sockfd_);
-    sockfd_ = -1;
-    freeaddrinfo(res);
-    return false;
-  }
-  APP_LOG(AS_INFO) << "TCP connection established to " << config_.host << ":" << config_.port;
+  for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    const int64_t elapsed_ms = monotonic_ms() - start_ms;
+    const int64_t remaining_total_ms = total_budget_ms - elapsed_ms;
+    if (remaining_total_ms <= 0) {
+      APP_LOG(AS_ERROR) << "TCP connect total budget exhausted (" << total_budget_ms << "ms)";
+      break;
+    }
+    const int64_t per_addr_timeout_ms = std::min<int64_t>(10000, remaining_total_ms);
 
+    int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+    if (fd < 0) {
+      last_errno = errno;
+      continue;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+      last_errno = errno;
+      ::close(fd);
+      continue;
+    }
+
+    int rc = ::connect(fd, rp->ai_addr, rp->ai_addrlen);
+    bool connected = false;
+    if (rc == 0) {
+      connected = true;
+    } else if (errno == EINPROGRESS) {
+      const int64_t addr_deadline_ms = monotonic_ms() + per_addr_timeout_ms;
+      while (true) {
+        const int64_t wait_ms = addr_deadline_ms - monotonic_ms();
+        if (wait_ms <= 0) {
+          last_errno = ETIMEDOUT;
+          break;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int ready = poll(&pfd, 1, static_cast<int>(wait_ms));
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready <= 0) {
+          last_errno = (ready == 0) ? ETIMEDOUT : errno;
+          break;
+        }
+        int so_err = 0;
+        socklen_t len = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+          connected = true;
+        } else {
+          last_errno = so_err ? so_err : errno;
+        }
+        break;
+      }
+    } else {
+      last_errno = errno;
+    }
+
+    if (connected) {
+      // Restore blocking mode for TLS handshake & HTTP upgrade, with 10 s I/O timeouts
+      // so stalled LTE handshakes fail fast instead of hanging indefinitely.
+      fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+      const int io_timeout_sec = std::max(5, std::min(15, config_.timeout_ms / 1000));
+      set_socket_timeouts(fd, io_timeout_sec);
+      sockfd_ = fd;
+      APP_LOG(AS_INFO) << "TCP connection established to " << config_.host << ":" << config_.port
+                       << " (family=" << rp->ai_family << ", fd=" << sockfd_ << ")";
+      freeaddrinfo(res);
+      return true;
+    }
+
+    APP_LOG(AS_WARNING) << "TCP connect attempt failed (family=" << rp->ai_family
+                        << "): " << strerror(last_errno);
+    ::close(fd);
+  }
+
+  APP_LOG(AS_ERROR) << "All TCP connect attempts failed for " << config_.host << ":"
+                    << config_.port << " (last error: " << strerror(last_errno) << ")";
   freeaddrinfo(res);
-  return true;
+  return false;
 }
 
 bool WebSocketClient::setup_ssl_context() {
@@ -750,10 +831,14 @@ std::vector<std::string> WebSocketClient::process_websocket_frames() {
         running_ = false;
         messages.push_back("DISCONNECTED");
       }
+    } else if (opcode == 0x0A) {
+      // Server PONG frame: liveness timestamp is refreshed below.
+      LogWsEvent("ws-pong", "direction=in bytes=" + std::to_string(total_frame_size - header_size - mask_offset));
     } else {
       APP_LOG(AS_WARNING) << "Skipping unhandled opcode: 0x" << std::to_string((int)opcode);
     }
 
+    last_rx_ms_.store(monotonic_ms());
     pos += total_frame_size;
   }
 
@@ -764,14 +849,42 @@ std::vector<std::string> WebSocketClient::process_websocket_frames() {
   return messages;
 }
 
+void WebSocketClient::handle_dead_socket(const std::string& reason) {
+  if (!running_.exchange(false)) return;
+  connected_ = false;
+  LogWsClose(1006, reason);
+  if (sockfd_ != -1) {
+    ::shutdown(sockfd_, SHUT_RDWR);
+  }
+  if (message_callback_) {
+    message_callback_("DISCONNECTED");
+  }
+  if (allow_reconnect_ && network_thread_) {
+    auto self = shared_from_this();
+    network_thread_->PostTask([self]() { self->attempt_reconnect(); });
+  }
+}
+
 void WebSocketClient::schedule_keepalive_ping(int delay_s) {
   if (!network_thread_) return;
   auto self = shared_from_this();
   network_thread_->PostDelayedTask(
       [self]() {
         if (!self->running_.load() || !self->is_connected()) return;
-        self->send_ping();
-        self->schedule_keepalive_ping(5);
+        const int64_t idle_ms = monotonic_ms() - self->last_rx_ms_.load();
+        if (idle_ms >= kPongTimeoutMs) {
+          APP_LOG(AS_ERROR) << "WebSocket keepalive timeout: no pong/inbound frame for "
+                            << idle_ms << "ms";
+          self->handle_dead_socket("ping timeout (no pong for " +
+                                   std::to_string(idle_ms) + "ms)");
+          return;
+        }
+        if (!self->send_ping_frame()) {
+          APP_LOG(AS_ERROR) << "WebSocket keepalive ping write failed; closing dead socket";
+          self->handle_dead_socket("ping write failed");
+          return;
+        }
+        self->schedule_keepalive_ping(kKeepalivePingIntervalSec);
       },
       webrtc::TimeDelta::Seconds(delay_s));
 }
@@ -799,12 +912,17 @@ bool WebSocketClient::write_raw_frame(const std::vector<unsigned char>& frame, c
   return true;
 }
 
-void WebSocketClient::send_ping() {
+bool WebSocketClient::send_ping_frame() {
   unsigned char mask[4];
   FillRandomMask(mask);
   const std::vector<unsigned char> frame = BuildMaskedClientFrame(0x9, nullptr, 0, mask);
-  if (!write_raw_frame(frame, "ping")) return;
+  if (!write_raw_frame(frame, "ping")) return false;
   LogWsEvent("ws-ping", "direction=out payload= bytes=0");
+  return true;
+}
+
+void WebSocketClient::send_ping() {
+  (void)send_ping_frame();
 }
 
 void WebSocketClient::send_pong_frame(const std::vector<unsigned char>& ping_payload) {
@@ -864,7 +982,7 @@ void WebSocketClient::async_read() {
     // there starves the tasks CreatePeerConnection posts to the same thread
     // (audio device setup), which deadlocks the callee. Poll for data with a
     // short timeout so the thread returns to its message loop between reads.
-    if (use_ssl_ && ssl_ && SSL_pending(ssl_) == 0) {
+    if (!use_ssl_ || (ssl_ && SSL_pending(ssl_) == 0)) {
       struct pollfd pfd;
       pfd.fd = sockfd_;
       pfd.events = POLLIN;

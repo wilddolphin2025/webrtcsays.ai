@@ -22,6 +22,8 @@
 #include <arpa/inet.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -104,6 +106,12 @@ private:
     // Maximum number of successive reconnect attempts before giving up
     static constexpr int kMaxReconnectAttempts = 10;
 
+    // Monotonic timestamp (ms) of the last inbound WebSocket frame (or listen start),
+    // used to detect half-open / dead LTE sockets when pings go unanswered.
+    std::atomic<int64_t> last_rx_ms_{0};
+    static constexpr int kKeepalivePingIntervalSec = 10;
+    static constexpr int64_t kPongTimeoutMs = 25000;
+
     // Configuration
     Config config_;
     webrtc::Thread* network_thread_;
@@ -119,6 +127,10 @@ private:
 
     // Internal methods
     bool create_socket_connection();
+    void set_socket_timeouts(int fd, int timeout_sec);
+    void handle_dead_socket(const std::string& reason);
+    static int64_t monotonic_ms();
+    bool send_ping_frame();
     bool setup_ssl_context();
     bool perform_ssl_handshake();
     bool send_http_handshake();

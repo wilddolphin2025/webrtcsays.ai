@@ -428,6 +428,33 @@ void DirectWanClient::OnWsMessage(const std::string& raw) {
     return;
   }
 
+  // CetaBridge room onboarding & creator-approval frames on /direct.
+  // Forward before fatal 409/400 handling so room errors never close /direct.
+  const bool room_frame =
+      HasPrefix(frame, "ROOMS ") ||
+      HasPrefix(frame, "ROOM_JOIN_REQUEST ") ||
+      HasPrefix(frame, "ROOM_JOIN_APPROVED ") ||
+      HasPrefix(frame, "ROOM_JOIN_DENIED ") ||
+      // ROOM-CHAT/1 server frames (ack to sender, fan-out, sync reply) and
+      // room lifecycle pushes. Without these the sender's message stays
+      // "Sending..." because ROOM_ACK / ROOM_MSG echo never reach the app.
+      HasPrefix(frame, "ROOM_ACK ") ||
+      HasPrefix(frame, "ROOM_MSG ") ||
+      HasPrefix(frame, "ROOM_MSGS ") ||
+      HasPrefix(frame, "ROOM_CLOSED ") ||
+      HasPrefix(frame, "ROOM_MOVED ") ||
+      HasPrefix(frame, "ROOM_HOST_CHANGED ") ||
+      frame == "202 Pending" || HasPrefix(frame, "202 ") ||
+      HasPrefix(frame, "400 Invalid Room") ||
+      HasPrefix(frame, "403 Forbidden") ||
+      HasPrefix(frame, "404 Room Not Found") ||
+      HasPrefix(frame, "404 Request Not Found") ||
+      HasPrefix(frame, "409 Room In Use");
+  if (room_frame) {
+    if (on_chat_frame) on_chat_frame(frame);
+    return;
+  }
+
   if (HasPrefix(frame, "OFFER ")) {
     Json::Value root;
     if (ParseJsonObject(frame.substr(6), &root) && root["sdp"].isString()) {
@@ -451,12 +478,20 @@ void DirectWanClient::OnWsMessage(const std::string& raw) {
     return;
   }
 
-  if (frame == "200 OK") {
+  // CetaBridge answers REGISTER with "200 OK" or "200 OK discoverable=0|1".
+  // Match the prefix, as Android WanFrames.registerOk does.
+  if (frame == "200 OK" || HasPrefix(frame, "200 OK ")) {
+    bool was_registered = false;
     {
       std::lock_guard<std::mutex> lock(state_mu_);
+      was_registered = registered_;
       registered_ = true;
     }
-    if (on_registered) on_registered();
+    if (!was_registered) {
+      if (on_registered) on_registered();
+    } else {
+      if (on_chat_frame) on_chat_frame(frame);
+    }
     return;
   }
   if (HasPrefix(frame, "RESULTS")) {

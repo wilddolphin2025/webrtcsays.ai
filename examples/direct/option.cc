@@ -470,7 +470,7 @@ Options parseOptions(const std::vector<std::string>& args) {
     "--websocket_signaling", "--no-websocket_signaling", "--websocket_port",
     "--call_setup_timeout_ms", "--media_grace_ms", "--hangup_ack_timeout_ms", "--tts_voice",
     "--signal-url", "--signal_url", "--token-file", "--token_file",
-    "--token-query", "--no-token-query", "--turns-file", "--turns_file",
+    "--token-query", "--no-token-query", "--turns-file", "--turns_file", "--force-turn-relay", "--force_turn_relay",
     "--token-env", "--token_env", "--ca-file", "--ca_file", "--stun",
     "--codec", "--res", "--fps", "--video-source", "--video_source",
     "--audio", "--stats", "--stats-jsonl", "--stats_jsonl", "--duration",
@@ -864,6 +864,8 @@ Options parseOptions(const std::vector<std::string>& args) {
         opts.token_in_query = true;
     } else if (arg == "--no-token-query") {
         opts.token_in_query = false;
+    } else if (arg == "--force-turn-relay" || arg == "--force_turn_relay") {
+        opts.force_turn_relay = true;
     } else if (arg.find("--turns-file=") == 0 || arg.find("--turns_file=") == 0) {
         const auto eq = arg.find('=');
         opts.turns_file = stripQuotes(arg.substr(eq + 1));

@@ -186,6 +186,7 @@ struct Options {
     // "vpio" forces it, "aec3" = CoreAudio HAL + WebRTC software AEC3 (the
     // pre-fix macOS path).
     std::string aec_mode{};
+    bool force_turn_relay = false;      // Debug/test: kRelay ICE transport policy
 };
 
 struct SignalEndpoint {

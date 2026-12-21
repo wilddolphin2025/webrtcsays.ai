@@ -648,14 +648,18 @@ bool DirectApplication::CreatePeerConnection() {
             srtp.sha1_80 ? "on" : "off", srtp.gcm ? "on" : "off", rtcp_ms);
   }
 
-  // Host, srflx and relay candidates so LAN calls connect directly.
-  config.type = webrtc::PeerConnectionInterface::kAll;
+  // Host, srflx and relay candidates so LAN calls connect directly, unless
+  // force_turn_relay is enabled (Debug/test) to force TURN relay only.
+  config.type = opts_.force_turn_relay
+                    ? webrtc::PeerConnectionInterface::kRelay
+                    : webrtc::PeerConnectionInterface::kAll;
   config.bundle_policy = webrtc::PeerConnectionInterface::kBundlePolicyMaxBundle;
   config.rtcp_mux_policy = webrtc::PeerConnectionInterface::kRtcpMuxPolicyRequire;
   config.continual_gathering_policy =
       webrtc::PeerConnectionInterface::GATHER_CONTINUALLY;
+  // Disable IPv6 on Wi-Fi to avoid dual-stack LAN stalls, but keep the default
+  // max_ipv6_networks so IPv6-only cellular LTE (NAT64/DNS64) can gather.
   config.disable_ipv6_on_wifi = true;
-  config.max_ipv6_networks = 0;
   config.port_allocator_config.flags |=
       webrtc::PORTALLOCATOR_ENABLE_ANY_ADDRESS_PORTS;
 

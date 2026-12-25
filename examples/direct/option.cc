@@ -1419,56 +1419,105 @@ DIRECT_API std::unique_ptr<webrtc::SessionDescriptionInterface> DirectCreateSess
   return webrtc::CreateSessionDescription(type, remote_sdp, error);
 }
 
+namespace {
+
+// Decodes one UTF-8 code point. Invalid or truncated sequences decode as
+// U+FFFD (never allowed), advancing one byte so decoding always progresses.
+void NextNicknameCodePoint(const std::string& s, size_t* i, uint32_t* cp) {
+  const unsigned char c = static_cast<unsigned char>(s[*i]);
+  size_t len = 1;
+  uint32_t v = c;
+  if (c < 0x80) {
+    len = 1;
+  } else if ((c & 0xE0) == 0xC0) {
+    len = 2;
+    v = c & 0x1F;
+  } else if ((c & 0xF0) == 0xE0) {
+    len = 3;
+    v = c & 0x0F;
+  } else if ((c & 0xF8) == 0xF0) {
+    len = 4;
+    v = c & 0x07;
+  } else {
+    ++*i;
+    *cp = 0xFFFD;
+    return;
+  }
+  if (*i + len > s.size()) {
+    *i = s.size();
+    *cp = 0xFFFD;
+    return;
+  }
+  for (size_t k = 1; k < len; ++k) {
+    const unsigned char cc = static_cast<unsigned char>(s[*i + k]);
+    if ((cc & 0xC0) != 0x80) {
+      ++*i;
+      *cp = 0xFFFD;
+      return;
+    }
+    v = (v << 6) | (cc & 0x3F);
+  }
+  *i += len;
+  *cp = v;
+}
+
+// Latin, Cyrillic, or Chinese letters, ASCII digits, and . @ _ -.
+// Keep in sync with LCIsAllowedNicknameCodePoint (iOS LCRoomCredentials.m)
+// and NameLetters.isAllowedLetter (Android NameLetters.kt).
+bool IsAllowedNicknameCodePoint(uint32_t cp) {
+  if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+  if (cp >= '0' && cp <= '9') return true;
+  if (cp == '.' || cp == '@' || cp == '_' || cp == '-') return true;
+  if (cp >= 0x00C0 && cp <= 0x024F) return cp != 0x00D7 && cp != 0x00F7;
+  if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
+  if (cp >= 0x0400 && cp <= 0x04FF) return cp != 0x0482 && !(cp >= 0x0483 && cp <= 0x0489);
+  if (cp >= 0x0500 && cp <= 0x052F) return true;
+  if (cp >= 0x1C80 && cp <= 0x1C88) return true;
+  if (cp >= 0xA640 && cp <= 0xA69F) {
+    return !(cp == 0xA66F || (cp >= 0xA674 && cp <= 0xA67D) || cp == 0xA69E || cp == 0xA69F);
+  }
+  if (cp >= 0x3400 && cp <= 0x4DBF) return true;
+  if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
+  if (cp >= 0xF900 && cp <= 0xFAFF) return true;
+  if (cp >= 0x20000 && cp <= 0x2EBE0) return true;
+  if (cp >= 0x30000 && cp <= 0x323AF) return true;
+  return false;
+}
+
+void AppendNicknameUtf8(std::string* out, uint32_t cp) {
+  if (cp < 0x80) {
+    out->push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+}  // namespace
+
 DIRECT_API std::string SanitizeRoomNickname(const std::string& raw) {
+  // Keeps only Latin, Cyrillic, and Chinese letters, digits, and . @ _ -
+  // (max 64 Unicode code points). Everything else is dropped.
   std::string out;
   out.reserve(raw.size());
-  const size_t n = raw.size();
   size_t i = 0;
-  auto push_dash = [&] {
-    if (out.empty() || out.back() != '-') out.push_back('-');
-  };
-  while (i < n) {
-    const unsigned char c = static_cast<unsigned char>(raw[i]);
-    if (c == '\'') {
-      ++i;
-      continue;
+  size_t count = 0;
+  while (i < raw.size() && count < 64) {
+    uint32_t cp = 0;
+    NextNicknameCodePoint(raw, &i, &cp);
+    if (IsAllowedNicknameCodePoint(cp)) {
+      AppendNicknameUtf8(&out, cp);
+      ++count;
     }
-    if (c == 0xE2 && i + 2 < n &&
-        static_cast<unsigned char>(raw[i + 1]) == 0x80 &&
-        (static_cast<unsigned char>(raw[i + 2]) == 0x99 ||
-         static_cast<unsigned char>(raw[i + 2]) == 0x98)) {
-      i += 3;
-      continue;
-    }
-    const bool allowed =
-        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-    if (allowed) {
-      out.push_back(static_cast<char>(c));
-      ++i;
-      continue;
-    }
-    size_t len = 1;
-    if ((c & 0xE0) == 0xC0) len = 2;
-    else if ((c & 0xF0) == 0xE0) len = 3;
-    else if ((c & 0xF8) == 0xF0) len = 4;
-    if (i + len > n) len = n - i;
-    i += len;
-    push_dash();
   }
-  auto trim = [](std::string s) {
-    size_t b = 0, e = s.size();
-    while (b < e && (s[b] == '-' || s[b] == '.')) ++b;
-    while (e > b && (s[e - 1] == '-' || s[e - 1] == '.')) --e;
-    return s.substr(b, e - b);
-  };
-  std::string collapsed;
-  collapsed.reserve(out.size());
-  for (char ch : out) {
-    if (ch == '-' && !collapsed.empty() && collapsed.back() == '-') continue;
-    collapsed.push_back(ch);
-  }
-  out = trim(std::move(collapsed));
-  if (out.size() > 64) out.resize(64);
-  return trim(std::move(out));
+  return out;
 }

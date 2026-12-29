@@ -503,6 +503,9 @@ void DirectPeer::BeginCall() {
     media_connected_ = false;
     ice_restart_in_progress_ = false;
     auto_ice_restart_tried_ = false;
+    local_host_candidates_ = 0;
+    local_srflx_candidates_ = 0;
+    local_relay_candidates_ = 0;
     pc_state_ = webrtc::PeerConnectionInterface::PeerConnectionState::kNew;
     if (opts_.call_setup_timeout_ms > 0 && main_thread()) {
         main_thread()->PostDelayedTask(
@@ -849,6 +852,10 @@ void DirectPeer::OnIceCandidate(const webrtc::IceCandidateInterface* candidate) 
                       c.relay_protocol().empty() ? "-" : c.relay_protocol().c_str(), adapter.c_str(),
                       under.c_str(), c.network_name().empty() ? "-" : c.network_name().c_str());
         DirectPublicLog(line);
+        const std::string type(c.type_name());
+        if (type == "relay") ++local_relay_candidates_;
+        else if (type == "srflx") ++local_srflx_candidates_;
+        else if (type == "host") ++local_host_candidates_;
     }
 
     RTC_LOG(LS_INFO) << "New ICE candidate: " << sdp 
@@ -1076,6 +1083,9 @@ void DirectPeer::RestartIce() {
         auto pc = peer_connection();
         if (!pc) return;
         fprintf(stderr, "[peer] RestartIce: creating ice_restart offer\n");
+        local_host_candidates_ = 0;
+        local_srflx_candidates_ = 0;
+        local_relay_candidates_ = 0;
         DirectSignalingLog("ice-restart", "creating offer");
         pc->RestartIce();
         webrtc::PeerConnectionInterface::RTCOfferAnswerOptions offer_options;
@@ -1567,6 +1577,22 @@ void DirectPeer::OnIceConnectionChange(webrtc::PeerConnectionInterface::IceConne
         new_state == webrtc::PeerConnectionInterface::kIceConnectionClosed) {
         RTC_LOG(LS_INFO) << "Connection failed/disconnected/closed. Waiting for Disconnect() to finish before signaling closed.";
     }
+}
+
+void DirectPeer::OnIceSelectedCandidatePairChanged(const webrtc::CandidatePairChangeEvent& event) {
+    const webrtc::Candidate& l = event.selected_candidate_pair.local_candidate();
+    const webrtc::Candidate& r = event.selected_candidate_pair.remote_candidate();
+    char line[256];
+    std::snprintf(line, sizeof(line),
+                  "ICE selected pair local type=%s proto=%s relay-proto=%s adapter=%s if=%s | remote type=%s proto=%s"
+                  " (gathered host=%d srflx=%d relay=%d)",
+                  std::string(l.type_name()).c_str(), l.protocol().c_str(),
+                  l.relay_protocol().empty() ? "-" : l.relay_protocol().c_str(),
+                  webrtc::AdapterTypeToString(l.network_type()).c_str(),
+                  l.network_name().empty() ? "-" : l.network_name().c_str(),
+                  std::string(r.type_name()).c_str(), r.protocol().c_str(),
+                  local_host_candidates_.load(), local_srflx_candidates_.load(), local_relay_candidates_.load());
+    DirectPublicLog(line);
 }
 
 // Method for external logic to wait for the closed signal

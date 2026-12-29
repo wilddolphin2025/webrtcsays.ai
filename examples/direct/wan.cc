@@ -308,6 +308,27 @@ bool DirectWanClient::RestartIceRelayOnly() {
   return RestartIce();
 }
 
+bool DirectWanClient::RestartIceFresh() {
+  if (!InCall()) return false;
+  auto apply = [this]() {
+    if (!peer_connection_) return;
+    auto config = peer_connection_->GetConfiguration();
+    config.type = opts_.force_turn_relay ? webrtc::PeerConnectionInterface::kRelay
+                                         : webrtc::PeerConnectionInterface::kAll;
+    if (!FillIceServers(config)) return;
+    const webrtc::RTCError err = peer_connection_->SetConfiguration(config);
+    DirectPublicLog(err.ok() ? "ICE restart: all candidates with the current TURN list"
+                             : "ICE restart: could not refresh the ICE configuration");
+  };
+  webrtc::Thread* t = signaling_thread();
+  if (!t || t->IsCurrent()) {
+    apply();
+  } else {
+    t->BlockingCall(apply);
+  }
+  return RestartIce();
+}
+
 bool DirectWanClient::RestartIce() {
   std::string id;
   bool reg = false;

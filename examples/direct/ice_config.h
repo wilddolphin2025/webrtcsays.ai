@@ -14,7 +14,9 @@
 namespace direct_ice {
 
 // Used when no --stun is configured, so srflx candidates are always gathered.
-inline const char* DefaultStunUrl() { return "stun:stun.l.google.com:19302"; }
+// CetaCall's own STUN (coturn on cb.wilddolphin.us answers Binding on 3478);
+// no third-party STUN server.
+inline const char* DefaultStunUrl() { return "stun:cb.wilddolphin.us:3478"; }
 
 struct TurnEntry {
   std::string uri;

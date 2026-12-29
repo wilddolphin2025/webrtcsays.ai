@@ -32,6 +32,11 @@ int main() {
   // STUN always present.
   Expect(EffectiveStunUrls({}).size() == 1 && EffectiveStunUrls({})[0] == DefaultStunUrl(), "default stun");
   Expect(EffectiveStunUrls({"stun:x.example:3478"})[0] == "stun:x.example:3478", "given stun kept");
+  // The STUN list never names a third-party (google) host, default included.
+  Expect(std::string(DefaultStunUrl()) == "stun:cb.wilddolphin.us:3478", "default stun is our own server");
+  for (const auto& u : EffectiveStunUrls({})) {
+    Expect(u.find("google") == std::string::npos && u.find("19302") == std::string::npos, "no google stun in default list");
+  }
   Expect(CountServers({"stun:x:1"}, full).total() == 4, "count total");
   Expect(TransportOf("turn:h:3478") == TurnTransport::kUdp, "no transport = udp");
   Expect(HostOf("turns:cb.example.us:5349?transport=tcp") == "cb.example.us", "host of");

@@ -461,6 +461,8 @@ class DIRECT_API DirectPeer : public DirectApplication {
   // a BYE is sent before media is torn down.
   void EndCall(const char* reason, bool notify_remote);
   bool InCall() const { return in_call_.load(); }
+  // Relay candidates gathered since the call began or the last ICE restart.
+  int local_relay_candidates() const { return local_relay_candidates_.load(); }
   // Triggers an ICE restart offer (ice_restart = true) on the active PeerConnection
   // and keeps the call alive across a 15 s recovery grace window. Thread-safe.
   void RestartIce();
@@ -481,6 +483,8 @@ class DIRECT_API DirectPeer : public DirectApplication {
   void OnSignalingChange(
       webrtc::PeerConnectionInterface::SignalingState new_state) override;
   void OnIceConnectionChange(webrtc::PeerConnectionInterface::IceConnectionState new_state) override;
+  // Release-visible log of the selected pair (types, protocols, adapters; no addresses).
+  void OnIceSelectedCandidatePairChanged(const webrtc::CandidatePairChangeEvent& event) override;
 
   // Event to signal complete connection closure
   webrtc::Event connection_closed_event_;
@@ -542,6 +546,12 @@ class DIRECT_API DirectPeer : public DirectApplication {
   std::atomic<bool> media_connected_{false};
   std::atomic<bool> ice_restart_in_progress_{false};
   std::atomic<bool> auto_ice_restart_tried_{false};
+  // Local candidates gathered for the current call / ICE generation (reset by
+  // BeginCall and RestartIce). The app's no-audio watchdog only restarts
+  // relay-only when a relay candidate actually exists.
+  std::atomic<int> local_host_candidates_{0};
+  std::atomic<int> local_srflx_candidates_{0};
+  std::atomic<int> local_relay_candidates_{0};
   std::atomic<webrtc::PeerConnectionInterface::PeerConnectionState> pc_state_{
       webrtc::PeerConnectionInterface::PeerConnectionState::kNew};
 

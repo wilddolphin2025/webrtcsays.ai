@@ -54,6 +54,10 @@ class DIRECT_API DirectWanClient : public DirectPeer {
   /// ICE restart that gathers relay candidates only, for when the direct
   /// path failed (no inbound audio). The next call is back to all candidates.
   bool RestartIceRelayOnly();
+  /// ICE restart with all candidate types and the current (fresh) TURN list,
+  /// for when no relay candidate was gathered so relay-only would gather
+  /// nothing. Also used after a late TURN account arrives.
+  bool RestartIceFresh();
   /// Closes the /direct socket and stops reconnecting. The object stays alive.
   void Disconnect() override;
 

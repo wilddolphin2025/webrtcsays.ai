@@ -968,13 +968,16 @@ bool BasicNetworkManager::IsIgnoredNetwork(const Network& network) const {
   }
 
 #if defined(WEBRTC_POSIX)
-  // VPN tunnels (Tailscale, iCloud Private Relay, corporate VPNs) advertise
-  // 100.x/10.x addresses that peers outside the tunnel cannot reach, and the
-  // tunnel can also capture the UDP that should stay on the LAN. Direct calls
-  // need the physical interface; ignore tunnel interfaces here.
+#if defined(WEBRTC_MAC) && !defined(WEBRTC_IOS)
+  // macOS console callee only: Tailscale/corporate tunnels advertise 100.x/10.x
+  // addresses that LAN peers cannot reach. On iOS a full-tunnel VPN (WireGuard,
+  // AmneziaWG, IPsec) owns the default route: STUN/TURN sent from en0 never
+  // leaves the phone, so the tunnel interface is the only one that can gather
+  // srflx and relay candidates. iOS keeps utun (ADAPTER_TYPE_VPN) networks.
   if (strncmp(network.name().c_str(), "utun", 4) == 0) {
     return true;
   }
+#endif
   // Filter out VMware/VirtualBox interfaces, typically named vmnet1,
   // vmnet8, or vboxnet0.
   if (strncmp(network.name().c_str(), "vmnet", 5) == 0 ||

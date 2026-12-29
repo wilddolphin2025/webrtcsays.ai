@@ -22,6 +22,8 @@
 #include <utility>
 
 #include "signaling_log.h"
+#include "ice_config.h"
+#include "rtc_base/network_constants.h"
 #include "api/peer_connection_interface.h"
 #include "api/rtc_event_log/rtc_event_log.h"
 #include "api/task_queue/default_task_queue_factory.h"
@@ -832,6 +834,22 @@ void DirectPeer::OnIceCandidate(const webrtc::IceCandidateInterface* candidate) 
 
     int mline_index = candidate->sdp_mline_index();
     DirectSignalingLog("local-ice", std::to_string(mline_index) + ":" + sdp);
+    {
+        // Release-visible: candidate type and the network it came from
+        // (adapter type, VPN underlying type, interface name). No addresses.
+        const webrtc::Candidate& c = candidate->candidate();
+        const std::string adapter = webrtc::AdapterTypeToString(c.network_type());
+        const std::string under = c.network_type() == webrtc::ADAPTER_TYPE_VPN
+                                      ? webrtc::AdapterTypeToString(c.underlying_type_for_vpn())
+                                      : std::string("-");
+        char line[224];
+        std::snprintf(line, sizeof(line),
+                      "ICE local candidate type=%s proto=%s relay-proto=%s adapter=%s vpn-underlying=%s if=%s",
+                      std::string(c.type_name()).c_str(), c.protocol().c_str(),
+                      c.relay_protocol().empty() ? "-" : c.relay_protocol().c_str(), adapter.c_str(),
+                      under.c_str(), c.network_name().empty() ? "-" : c.network_name().c_str());
+        DirectPublicLog(line);
+    }
 
     RTC_LOG(LS_INFO) << "New ICE candidate: " << sdp 
                      << " mid: " << candidate->sdp_mid()
@@ -1528,6 +1546,10 @@ void DirectPeer::OnIceConnectionChange(webrtc::PeerConnectionInterface::IceConne
     };
     const char* state_name = (new_state < 7) ? state_names[new_state] : "Unknown";
     DirectSignalingLog("ice-state", state_name);
+    {
+        std::string line = std::string("ICE connection state ") + state_name;
+        DirectPublicLog(line.c_str());
+    }
     
     RTC_LOG(LS_INFO) << "PeerConnection IceConnectionState changed to: " 
                      << static_cast<int>(new_state) << " (" << state_name << ")";

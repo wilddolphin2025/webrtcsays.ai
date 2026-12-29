@@ -12,6 +12,9 @@
 #include "json/json.h"
 #include "rtc_base/logging.h"
 #include "wsock.h"
+#include "ice_config.h"
+#include "option.h"
+#include "signaling_log.h"
 
 namespace {
 
@@ -236,6 +239,75 @@ bool DirectWanClient::ReconnectSignaling() {
   return true;
 }
 
+bool DirectWanClient::SetTurns(const std::string& turns) {
+  const std::vector<direct_ice::TurnEntry> entries = direct_ice::ParseTurns(turns);
+  if (entries.empty()) {
+    DirectPublicLog("SetTurns: rejected (no TURN servers)");
+    return false;
+  }
+  for (const auto& e : entries) {
+    std::string ice_error;
+    if (!IceUrlUsesHostname(e.uri, ice_error)) {
+      DirectPublicLog("SetTurns: rejected (TURN URI must use a hostname)");
+      return false;
+    }
+  }
+  const std::string full = direct_ice::EnsureTurnTransports(turns);
+  auto apply = [this, full]() {
+    opts_.turns = full;
+    if (!peer_connection_) {
+      const direct_ice::ServerCounts n =
+          direct_ice::CountServers(direct_ice::EffectiveStunUrls(opts_.stun_urls), full);
+      char line[160];
+      std::snprintf(line, sizeof(line),
+                    "SetTurns: TURN installed for the next PeerConnection (%d servers, turn=%d)",
+                    n.total(), n.turn_udp + n.turn_tcp + n.turn_tls);
+      DirectPublicLog(line);
+      return;
+    }
+    // A PeerConnection already exists (e.g. the OFFER raced the answer):
+    // hand it the servers so the next gathering/ICE restart uses them.
+    auto config = peer_connection_->GetConfiguration();
+    if (!FillIceServers(config)) {
+      DirectPublicLog("SetTurns: live PeerConnection kept its servers (invalid list)");
+      return;
+    }
+    const webrtc::RTCError err = peer_connection_->SetConfiguration(config);
+    DirectPublicLog(err.ok() ? "SetTurns: applied to the live PeerConnection (SetConfiguration)"
+                             : "SetTurns: SetConfiguration failed on the live PeerConnection");
+  };
+  // CreatePeerConnection runs on the signaling thread; write opts_.turns there
+  // so it can never race a PeerConnection build.
+  webrtc::Thread* t = signaling_thread();
+  if (!t || t->IsCurrent()) {
+    apply();
+  } else {
+    t->BlockingCall(apply);
+  }
+  return true;
+}
+
+bool DirectWanClient::RestartIceRelayOnly() {
+  if (!InCall()) return false;
+  auto apply = [this]() {
+    if (!peer_connection_) return;
+    auto config = peer_connection_->GetConfiguration();
+    config.type = webrtc::PeerConnectionInterface::kRelay;
+    // Refresh the server list too (a fresh TURN account may have been set).
+    if (!FillIceServers(config)) return;
+    const webrtc::RTCError err = peer_connection_->SetConfiguration(config);
+    DirectPublicLog(err.ok() ? "ICE restart: relay-only candidates (direct path failed)"
+                             : "ICE restart: could not switch to relay-only");
+  };
+  webrtc::Thread* t = signaling_thread();
+  if (!t || t->IsCurrent()) {
+    apply();
+  } else {
+    t->BlockingCall(apply);
+  }
+  return RestartIce();
+}
+
 bool DirectWanClient::RestartIce() {
   std::string id;
   bool reg = false;
@@ -395,6 +467,10 @@ void DirectWanClient::HandleAnswerSdp(const std::string& sdp) {
 
 void DirectWanClient::HandleIce(const std::string& candidate, int mline_index) {
   std::fprintf(stderr, "[wan] remote ice %d %s\n", mline_index, candidate.c_str());
+  {
+    const std::string line = "ICE remote candidate type=" + direct_ice::CandidateType(candidate);
+    DirectPublicLog(line.c_str());
+  }
   this->HandleMessage(nullptr,
                       "ICE:" + std::to_string(mline_index) + ":" + candidate,
                       webrtc::SocketAddress());

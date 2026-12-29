@@ -45,6 +45,15 @@ class DIRECT_API DirectWanClient : public DirectPeer {
   /// Triggers an ICE restart over /direct for the active call. If signaling is
   /// currently reconnecting, queues the ICE restart to fire upon REGISTER 200 OK.
   bool RestartIce();
+  /// Installs this call's TURN account ("uri;user;pass;..." triples, as
+  /// --turns or a --turns-file yields). Applied on the signaling thread
+  /// before the next PeerConnection is created; a live PeerConnection gets it
+  /// through SetConfiguration. UDP 3478, TCP 3478 and TLS 5349 transports are
+  /// ensured for every TURN host. Never logs credentials. False if invalid.
+  bool SetTurns(const std::string& turns);
+  /// ICE restart that gathers relay candidates only, for when the direct
+  /// path failed (no inbound audio). The next call is back to all candidates.
+  bool RestartIceRelayOnly();
   /// Closes the /direct socket and stops reconnecting. The object stays alive.
   void Disconnect() override;
 

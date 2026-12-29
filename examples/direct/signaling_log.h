@@ -34,6 +34,12 @@ typedef void (*DirectSignalingLogCallback)(void* ctx, const char* event,
 DIRECT_SIGNALING_API void DirectSetSignalingLogCallback(
     DirectSignalingLogCallback callback, void* ctx);
 
+// One diagnostic line that stays readable in release builds (os_log
+// %{public} on Apple, stderr elsewhere) and is also delivered to the
+// signaling callback as event "diag". Callers pass no secrets: counts,
+// candidate types, adapter types and states only.
+DIRECT_SIGNALING_API void DirectPublicLog(const char* text);
+
 #ifdef __cplusplus
 }
 

@@ -263,6 +263,9 @@ class DIRECT_API DirectApplication : public webrtc::PeerConnectionObserver {
  protected:
   Options opts_;  // Store command line options
   bool is_caller() const { return opts_.mode == "caller"; }
+  // Fills config.servers from opts_ (STUN always, TURN with UDP/TCP/TLS
+  // transports) and logs the server counts (no credentials). Signaling thread.
+  bool FillIceServers(webrtc::PeerConnectionInterface::RTCConfiguration& config);
 
   // Virtual method for derived classes to implement specific shutdown logic
   virtual void ShutdownInternal() {}

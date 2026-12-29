@@ -11,6 +11,7 @@
  */
 
 #include "signaling_log.h"
+#include "ice_config.h"
 #include "rtc_base/network.h"
 #include "rtc_base/ip_address.h"
 #include <unistd.h> // For usleep
@@ -289,6 +290,54 @@ bool DirectApplication::Initialize() {
     RTC_LOG(LS_ERROR) << "Failed to start threads";
     return false;
   }
+  return true;
+}
+
+bool DirectApplication::FillIceServers(
+    webrtc::PeerConnectionInterface::RTCConfiguration& config) {
+  config.servers.clear();
+  // STUN is always configured (default when --stun is absent), so srflx
+  // candidates are gathered even when no TURN account is installed.
+  const std::vector<std::string> stun_urls = direct_ice::EffectiveStunUrls(opts_.stun_urls);
+  for (const auto& stun_url : stun_urls) {
+    std::string ice_error;
+    if (!IceUrlUsesHostname(stun_url, ice_error)) {
+      RTC_LOG(LS_ERROR) << ice_error;
+      return false;
+    }
+    webrtc::PeerConnectionInterface::IceServer stun;
+    stun.uri = stun_url;
+    stun.urls.push_back(stun_url);
+    stun.tls_cert_policy = webrtc::PeerConnectionInterface::kTlsCertPolicySecure;
+    config.servers.push_back(stun);
+    RTC_LOG(LS_INFO) << "STUN config: " << stun_url;
+  }
+
+  // turns: "uri;user;pass;uri2;user2;pass2;..." (semicolon-separated triples).
+  // Every TURN host gets UDP 3478, TCP 3478 and TLS 5349 transports.
+  const std::string turns = direct_ice::EnsureTurnTransports(opts_.turns);
+  for (const auto& e : direct_ice::ParseTurns(turns)) {
+    std::string ice_error;
+    if (!IceUrlUsesHostname(e.uri, ice_error)) {
+      RTC_LOG(LS_ERROR) << ice_error;
+      return false;
+    }
+    webrtc::PeerConnectionInterface::IceServer turn;
+    turn.uri = e.uri;
+    turn.urls.push_back(e.uri);
+    turn.username = e.user;
+    turn.password = e.pass;
+    turn.tls_cert_policy = webrtc::PeerConnectionInterface::kTlsCertPolicySecure;
+    config.servers.push_back(turn);
+    RTC_LOG(LS_INFO) << "TURN server configured, tls_verify=on";
+  }
+  const direct_ice::ServerCounts n = direct_ice::CountServers(stun_urls, turns);
+  char line[192];
+  std::snprintf(line, sizeof(line),
+                "PeerConnection ICE servers: %d (stun=%d turn-udp=%d turn-tcp=%d turn-tls=%d) policy=%s",
+                n.total(), n.stun, n.turn_udp, n.turn_tcp, n.turn_tls,
+                config.type == webrtc::PeerConnectionInterface::kRelay ? "relay" : "all");
+  DirectPublicLog(line);
   return true;
 }
 
@@ -663,42 +712,8 @@ bool DirectApplication::CreatePeerConnection() {
   config.port_allocator_config.flags |=
       webrtc::PORTALLOCATOR_ENABLE_ANY_ADDRESS_PORTS;
 
-  for (const auto& stun_url : opts_.stun_urls) {
-    std::string ice_error;
-    if (!IceUrlUsesHostname(stun_url, ice_error)) {
-      RTC_LOG(LS_ERROR) << ice_error;
-      return false;
-    }
-    webrtc::PeerConnectionInterface::IceServer stun;
-    stun.uri = stun_url;
-    stun.urls.push_back(stun_url);
-    stun.tls_cert_policy = webrtc::PeerConnectionInterface::kTlsCertPolicySecure;
-    config.servers.push_back(stun);
-    RTC_LOG(LS_INFO) << "STUN config: " << stun_url;
-  }
-
-  // turns: "uri;user;pass;uri2;user2;pass2;..." (semicolon-separated triples)
-  if (!opts_.turns.empty()) {
-    std::vector<std::string> parts = stringSplit(opts_.turns, ";");
-    for (size_t i = 0; i + 2 < parts.size(); i += 3) {
-      std::string ice_error;
-      if (!IceUrlUsesHostname(parts[i], ice_error)) {
-        RTC_LOG(LS_ERROR) << ice_error;
-        return false;
-      }
-      webrtc::PeerConnectionInterface::IceServer turn;
-      turn.uri = parts[i];
-      turn.urls.push_back(parts[i]);
-      turn.username = parts[i + 1];
-      turn.password = parts[i + 2];
-      turn.tls_cert_policy = webrtc::PeerConnectionInterface::kTlsCertPolicySecure;
-      config.servers.push_back(turn);
-      RTC_LOG(LS_INFO) << "TURN server configured, tls_verify=on";
-    }
-  }
-  if (config.servers.empty()) {
-    RTC_LOG(LS_WARNING) << "No STUN or TURN servers configured. Pass --stun=stun:host:port "
-                           "and --turns=turns:host:5349?transport=tcp;user;pass";
+  if (!FillIceServers(config)) {
+    return false;
   }
 
   webrtc::PeerConnectionDependencies pc_dependencies(this);
